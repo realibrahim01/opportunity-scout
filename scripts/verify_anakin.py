@@ -42,10 +42,14 @@ ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / ".cache" / "checkpoint1"
 MAP_ROOT = "https://unstop.com"
 
-# An individual listing URL looks like /hackathon/<slug>-<id> or /o/<id>,
-# as opposed to the /hackathons index page.
+# Individual listings live at /<section>/<slug>-<numeric-id>, e.g.
+#   https://unstop.com/hackathons/hack24-hackathon-bit-mesra-ranchi-742682
+# The trailing numeric id is what separates a real listing from an index
+# page (/hackathons) or a marketing page (/employers/...//hackathons).
 LISTING_RE = re.compile(
-    r"unstop\.com/(hackathon|internship|competition|o|jobs)/[^/?#]+", re.I
+    r"unstop\.com/(?:hackathons|internships|competitions|jobs|workshops-webinars|o)"
+    r"/[^/?#]*-\d{4,}(?:[/?#]|$)",
+    re.I,
 )
 
 BLOCKERS = [
