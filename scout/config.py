@@ -125,7 +125,7 @@ class Settings:
     # Checkpoint 1 measured ~31s per uncached scrape, so 115 listings would
     # be roughly an hour of fetching - unusable for a live demo. Cached runs
     # are near-instant, so this caps only the first (cold) run.
-    max_listings: int = 18
+    max_listings: int = 12
     # How many links map() may return before filtering. Cheap, so keep wide:
     # a big discovery pool with a small scrape budget gives better matches.
     discovery_limit: int = 120
@@ -201,7 +201,7 @@ def load_settings(*, require_llm: bool = True) -> Settings:
         profile_path=root / (_get("SCOUT_PROFILE") or "profile.yaml"),
         scrape_country=(_get("ANAKIN_COUNTRY") or "in").strip(),
         scrape_use_browser=_env_bool("ANAKIN_USE_BROWSER", False),
-        max_listings=_env_int("SCOUT_MAX_LISTINGS", 18),
+        max_listings=_env_int("SCOUT_MAX_LISTINGS", 12),
         discovery_limit=_env_int("SCOUT_DISCOVERY_LIMIT", 120),
         scrape_concurrency=_env_int("SCOUT_SCRAPE_CONCURRENCY", 4),
     )
