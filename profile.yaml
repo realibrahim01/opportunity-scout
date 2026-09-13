@@ -1,0 +1,56 @@
+# Opportunity Scout - candidate profile.
+# Edited live in the Streamlit sidebar; this file is the default / fallback.
+
+name: Ibrahim Shaikh
+headline: 3rd-year B.Tech student, AI & Data Science
+
+education:
+  degree: B.Tech
+  branch: Artificial Intelligence & Data Science
+  year: 3
+  institution: Keystone School of Engineering
+  city: Pune
+  country: India
+
+skills:
+  strong:
+    - Python
+    - LLM API integration
+    - React Native / TypeScript
+  working:
+    - Java / Spring Boot
+    - Kotlin / Jetpack Compose
+  learning:
+    - agentic AI systems
+    - applied ML
+
+interests:
+  - agentic AI
+  - applied ML
+  - football
+
+seeking:
+  - internships
+  - hackathons
+
+location_preference:
+  modes: [online, hybrid]
+  cities: [Pune]
+  # Reject anything requiring relocation outside these unless fully remote.
+  relocation_ok: false
+
+constraints:
+  # Used by the scorer as hard/soft filters.
+  team_size_ok: [1, 2, 3, 4]     # solo-capable matters; big-team-only ranks lower
+  min_days_to_deadline: 2        # anything closing sooner is deprioritised
+  eligibility_notes: >
+    Currently enrolled undergraduate, graduating 2027. Not eligible for
+    graduate-only or working-professional-only listings.
+
+scoring_weights:
+  # Must sum to 1.0. Surfaced in the UI so the rubric is explainable.
+  skill_match: 0.30
+  interest_match: 0.20
+  eligibility: 0.25
+  logistics: 0.15      # mode, location, deadline runway
+  prestige_reward: 0.10
