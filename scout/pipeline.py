@@ -14,10 +14,12 @@ from __future__ import annotations
 
 import concurrent.futures as cf
 import csv
+import datetime as dt
 import hashlib
 import io
 import json
 import logging
+import re
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -95,6 +97,8 @@ class ScoredListing:
     tags: list[str] = field(default_factory=list)
     fit_score: int = 0
     rationale: str = ""
+    is_open: bool = True
+    deadline_date: str = ""
     blurb: str = ""
     error: str = ""
 
@@ -160,7 +164,10 @@ class ScrapeCache:
 
 # ------------------------------------------------------------------ prompts ---
 
-EXTRACT_SCORE_SYSTEM = """\
+EXTRACT_SCORE_SYSTEM_TMPL = """\
+Today's date is {today}. Use it to judge whether a listing is still open - \
+do NOT infer recency from the page's tone or from your training data.
+
 You read a scraped hackathon/competition listing and return structured data \
 AND a fit judgement for one specific candidate, in a single JSON object.
 
@@ -177,12 +184,18 @@ Return EXACTLY this shape, no extra keys:
   "prize": string,
   "tags": [string],
   "fit_score": integer 0-100,
-  "rationale": string
+  "rationale": string,
+  "is_open": true | false
 }
 
 Rules:
 - Use "" for any field the page does not state. Never invent facts.
 - Dates: prefer YYYY-MM-DD. If only a text date is present, keep it verbatim.
+- is_open: true if registration is still open as of {today}, false if the
+  deadline has passed or the page says registration is closed/ended. If the
+  page gives no date and no closed/ended wording, use true.
+- deadline: the registration close date. If the page shows a relative hint
+  such as "6 days left", convert it using {today}.
 - prize: keep the currency symbol and magnitude as written.
 - tags: 2-5 lowercase topic tags (e.g. "ai", "web3", "fintech", "robotics").
 - fit_score reflects THIS candidate: skill overlap, interest overlap,
@@ -203,6 +216,89 @@ Rules:
 - Mention at most two real skills from the candidate profile.
 - No flattery, no "I am excited to", no exclamation marks.
 - Output the blurb text only - no quotes, no preamble, no JSON."""
+
+
+# ---------------------------------------------------------------- liveness ---
+
+# Formats seen in real Unstop data: ISO dates, ISO timestamps with offsets,
+# and human text like "30 Sep 26".
+_DATE_FORMATS = (
+    "%Y-%m-%d", "%d %b %y", "%d %b %Y", "%d %B %Y", "%d/%m/%Y", "%Y/%m/%d",
+    "%b %d, %Y", "%d-%m-%Y",
+)
+
+
+def parse_deadline(raw: str) -> dt.date | None:
+    """Best-effort date out of whatever the model returned. None if unknown."""
+    if not raw or not raw.strip():
+        return None
+    text = raw.strip()
+
+    # ISO timestamp with or without offset: 2026-10-17T22:29:48+05:30
+    try:
+        return dt.datetime.fromisoformat(text.replace("Z", "+00:00")).date()
+    except ValueError:
+        pass
+
+    # Bare ISO date hiding inside a longer string.
+    m = re.search(r"(\d{4})-(\d{2})-(\d{2})", text)
+    if m:
+        try:
+            return dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except ValueError:
+            pass
+
+    for fmt in _DATE_FORMATS:
+        try:
+            return dt.datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+# Unstop occasionally serves its generic SPA shell instead of the listing.
+# Extraction then faithfully reports the site's own <title> and nothing else,
+# which reaches the table as a contentless row.
+_SHELL_MARKERS = (
+    "unstop - competitions",
+    "competitions, quizzes, hackathons",
+    "scholarships and internships for students",
+)
+
+
+def looks_usable(s: "ScoredListing") -> bool:
+    """
+    Reject rows that carry no real listing content.
+
+    A page that returned the site shell has the site's title and empty
+    everything else. Showing that in a ranked table makes the whole agent
+    look broken, so it is treated as a scrape failure, not a result.
+    """
+    title = (s.title or "").strip().lower()
+    if not title:
+        return False
+    if any(m in title for m in _SHELL_MARKERS):
+        return False
+    # No organiser AND no dates at all means extraction found nothing real.
+    if not s.organiser.strip() and not s.deadline.strip() and not s.start_date.strip():
+        return False
+    return True
+
+
+def is_live(s: "ScoredListing", today: dt.date) -> bool:
+    """
+    A listing is live unless we can PROVE it is not.
+
+    Proof is either a parsed deadline strictly before today, or the model
+    reporting is_open=false. An unparseable or absent deadline is not proof,
+    so those are kept rather than silently dropped.
+    """
+    d = parse_deadline(s.deadline)
+    if d is not None:
+        s.deadline_date = d.isoformat()
+        if d < today:
+            return False
+    return bool(s.is_open)
 
 
 # ------------------------------------------------------------------- steps ---
@@ -231,6 +327,7 @@ def extract_and_score(
     listing: DiscoveredListing,
     markdown: str,
     profile_text: str,
+    today: dt.date | None = None,
 ) -> ScoredListing:
     """One LLM call: structured fields + fit score + rationale."""
     out = ScoredListing(url=listing.url, kind=listing.kind)
@@ -248,7 +345,12 @@ def extract_and_score(
     )
 
     try:
-        data = provider.complete_json(EXTRACT_SCORE_SYSTEM, user)
+        # NB: plain str.replace, not .format() - the prompt embeds a literal
+        # JSON schema whose braces would be parsed as format placeholders.
+        system = EXTRACT_SCORE_SYSTEM_TMPL.replace(
+            "{today}", (today or dt.date.today()).isoformat()
+        )
+        data = provider.complete_json(system, user)
     except LLMJSONError as e:
         out.error = f"unparseable model output: {e}"
         return out
@@ -274,6 +376,7 @@ def extract_and_score(
     tags = data.get("tags")
     out.tags = [_s(t) for t in tags][:5] if isinstance(tags, list) else []
     out.fit_score = _clamp_score(data.get("fit_score"))
+    out.is_open = data.get("is_open") is not False
     return out
 
 
@@ -301,105 +404,151 @@ def run(
     *,
     limit: int | None = None,
     top_n_blurbs: int = 3,
+    require_live: bool = True,
+    max_scrape_factor: float = 3.0,
+    today: dt.date | None = None,
     on_progress: ProgressFn | None = None,
 ) -> RunResult:
-    """Full agent loop. Never raises for per-listing failures."""
+    """
+    Full agent loop. Never raises for per-listing failures.
+
+    When `require_live` is set, listings whose deadline has already passed are
+    dropped and replaced: the loop keeps pulling the next batch of candidates
+    until it has `limit` live ones, the candidate pool is exhausted, or it has
+    scraped `limit * max_scrape_factor` pages. The cap is what stops a fully
+    archived pool from scraping forever.
+    """
     say = on_progress or (lambda _m: None)
+    today = today or dt.date.today()
     t0 = time.time()
     result = RunResult()
+
+    target = limit if limit is not None else settings.max_listings
+    scrape_cap = max(target, int(target * max_scrape_factor))
 
     profile = load_profile(settings.profile_path)
     profile_text = profile_summary(profile)
     provider = build_provider(settings)
     cache = ScrapeCache(settings.cache_dir, enabled=settings.cache_enabled)
 
-    # 1. DISCOVER -----------------------------------------------------------
+    # 1. DISCOVER - take the whole pool, newest-first; the cap is applied
+    # later, after we know which listings are actually live.
     say("Discovering listings on Unstop...")
     with Discoverer(settings, on_progress=say) as d:
-        report = d.discover(limit=limit)
+        report = d.discover(limit=10_000)
         client = d.client
-        listings = report.listings
-        result.discovered = len(listings)
+        candidates = report.listings
+        result.discovered = len(candidates)
         result.errors.extend(report.errors)
 
-        if not listings:
+        if not candidates:
             result.duration_s = time.time() - t0
             say("No listings discovered.")
             return result
 
-        # 2. SCRAPE ---------------------------------------------------------
-        say(f"Scraping {len(listings)} listings...")
-        pages: dict[str, str] = {}
-        workers = max(1, min(settings.scrape_concurrency, len(listings)))
-        with cf.ThreadPoolExecutor(max_workers=workers) as pool:
-            futs = {
-                pool.submit(scrape_listing, client, settings, cache, l.url): l
-                for l in listings
-            }
-            done = 0
-            for fut in cf.as_completed(futs):
-                l = futs[fut]
-                done += 1
-                try:
-                    md, cached = fut.result()
-                except AnakinError as e:
-                    result.errors.append(f"scrape {l.url}: {type(e).__name__}: {e}")
-                    say(f"  [{done}/{len(listings)}] FAILED {l.title_guess[:40]}")
-                    continue
-                if not md:
-                    result.errors.append(f"scrape {l.url}: empty")
-                    continue
-                pages[l.url] = md
-                result.cache_hits += int(cached)
-                say(
-                    f"  [{done}/{len(listings)}] "
-                    f"{'cached' if cached else 'fetched'} "
-                    f"{len(md):,}ch  {l.title_guess[:38]}"
-                )
-        result.scraped = len(pages)
+        say(
+            f"{len(candidates)} candidates; need {target} live "
+            f"(scrape cap {scrape_cap})"
+        )
 
-    # 3. REASON: extract + score in one call per listing ---------------------
-    say(f"Extracting and scoring {len(pages)} listings (1 LLM call each)...")
-    scored: list[ScoredListing] = []
-    workers = max(1, min(settings.scrape_concurrency, len(pages) or 1))
-    with cf.ThreadPoolExecutor(max_workers=workers) as pool:
-        futs = {
-            pool.submit(extract_and_score, provider, l, pages[l.url], profile_text): l
-            for l in listings
-            if l.url in pages
-        }
-        done = 0
-        for fut in cf.as_completed(futs):
-            l = futs[fut]
-            done += 1
-            try:
-                s = fut.result()
-            except Exception as e:  # noqa: BLE001 - one listing must not kill the run
-                s = ScoredListing(url=l.url, kind=l.kind, error=f"{type(e).__name__}: {e}")
-            scored.append(s)
-            if s.ok:
-                say(f"  [{done}/{len(futs)}] {s.fit_score:3}  {s.title[:46]}")
-            else:
-                result.errors.append(f"score {l.url}: {s.error}")
-                say(f"  [{done}/{len(futs)}] ERR  {l.title_guess[:44]}")
+        live: list[ScoredListing] = []
+        expired: list[ScoredListing] = []
+        cursor = 0
+        scraped_total = 0
 
-    result.listings = scored
-    result.scored = sum(1 for s in scored if s.ok)
-    result.failed = sum(1 for s in scored if not s.ok)
+        while len(live) < target and cursor < len(candidates) and scraped_total < scrape_cap:
+            need = target - len(live)
+            batch = candidates[cursor : cursor + max(need, 4)]
+            cursor += len(batch)
+            batch = batch[: max(0, scrape_cap - scraped_total)]
+            if not batch:
+                break
 
-    # 4. ACT: blurbs for the top matches only -------------------------------
+            # --- 2. SCRAPE the batch ---
+            say(f"Scraping batch of {len(batch)} (have {len(live)}/{target} live)...")
+            pages: dict[str, str] = {}
+            workers = max(1, min(settings.scrape_concurrency, len(batch)))
+            with cf.ThreadPoolExecutor(max_workers=workers) as pool:
+                futs = {
+                    pool.submit(scrape_listing, client, settings, cache, l.url): l
+                    for l in batch
+                }
+                for fut in cf.as_completed(futs):
+                    l = futs[fut]
+                    try:
+                        md, cached = fut.result()
+                    except AnakinError as e:
+                        result.errors.append(f"scrape {l.url}: {type(e).__name__}: {e}")
+                        continue
+                    if not md:
+                        result.errors.append(f"scrape {l.url}: empty")
+                        continue
+                    pages[l.url] = md
+                    result.cache_hits += int(cached)
+            scraped_total += len(pages)
+            result.scraped += len(pages)
+
+            # --- 3. REASON: extract + score, one call per listing ---
+            say(f"  scoring {len(pages)}...")
+            workers = max(1, min(settings.scrape_concurrency, len(pages) or 1))
+            with cf.ThreadPoolExecutor(max_workers=workers) as pool:
+                futs = {
+                    pool.submit(
+                        extract_and_score, provider, l, pages[l.url],
+                        profile_text, today,
+                    ): l
+                    for l in batch
+                    if l.url in pages
+                }
+                for fut in cf.as_completed(futs):
+                    l = futs[fut]
+                    try:
+                        sc = fut.result()
+                    except Exception as e:  # noqa: BLE001
+                        sc = ScoredListing(url=l.url, kind=l.kind,
+                                           error=f"{type(e).__name__}: {e}")
+                    if not sc.ok:
+                        result.errors.append(f"score {l.url}: {sc.error}")
+                        continue
+                    if not looks_usable(sc):
+                        result.errors.append(
+                            f"unusable (page shell / no content): {l.url}"
+                        )
+                        say(f"    skip (no content) {l.title_guess[:38]}")
+                        continue
+                    if require_live and not is_live(sc, today):
+                        expired.append(sc)
+                        say(f"    skip (closed {sc.deadline_date or sc.deadline or '?'}) "
+                            f"{sc.title[:38]}")
+                        continue
+                    live.append(sc)
+                    say(f"    [{len(live)}/{target}] {sc.fit_score:3}  {sc.title[:40]}")
+
+        result.listings = live[:target]
+        result.scored = len(result.listings)
+        result.failed = len(expired)
+
+        if expired:
+            say(f"Filtered out {len(expired)} expired listings.")
+        if len(result.listings) < target:
+            say(
+                f"WARNING: only {len(result.listings)} live listings found "
+                f"(wanted {target}); scraped {scraped_total} of "
+                f"{len(candidates)} candidates."
+            )
+
+    # 4. ACT: blurbs for the top matches only
     top = result.ranked[:top_n_blurbs]
     if top:
         say(f"Writing application blurbs for the top {len(top)}...")
-        for s in top:
-            s.blurb = generate_blurb(provider, s, profile_text)
-            say(f"  blurb: {s.title[:50]}")
+        for sc in top:
+            sc.blurb = generate_blurb(provider, sc, profile_text)
+            say(f"  blurb: {sc.title[:50]}")
 
     result.duration_s = time.time() - t0
     say(
-        f"Done in {result.duration_s:.1f}s - "
-        f"{result.scored} scored, {result.failed} failed, "
-        f"{result.cache_hits} cached scrapes"
+        f"Done in {result.duration_s:.1f}s - {result.scored} live, "
+        f"{result.failed} expired, {result.cache_hits} cached scrapes"
     )
     return result
 

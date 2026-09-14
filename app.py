@@ -129,7 +129,7 @@ if go:
             st.session_state.result = result
             status.update(
                 label=f"Done in {time.time() - t0:.1f}s - "
-                      f"{result.scored} scored, {result.failed} failed",
+                      f"{result.scored} live, {result.failed} expired/filtered",
                 state="complete",
             )
         except Exception as e:  # noqa: BLE001
@@ -145,7 +145,7 @@ if result is not None and result.ranked:
 
     a, b, c, d = st.columns(4)
     a.metric("Discovered", result.discovered)
-    b.metric("Scored", result.scored)
+    b.metric("Live", result.scored)
     c.metric("Top score", ranked[0].fit_score)
     d.metric("Run time", f"{result.duration_s:.0f}s")
 

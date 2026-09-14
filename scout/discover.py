@@ -72,6 +72,17 @@ SECTION_TO_KIND = {
 
 UNSTOP_ROOT = "https://unstop.com"
 
+# Mapping the SITE ROOT surfaces mostly archived listings (max id ~1.2M, zero
+# above 1.5M). Mapping the SECTION INDEX surfaces current ones (max id ~1.76M,
+# 15 above 1.5M). The ?oppstatus=open filter the site UI applies is a
+# client-side SPA param - map() returns byte-identical results with and
+# without it - so the index URL, not the query string, is what matters.
+SECTION_INDEX = {
+    "hackathon": "https://unstop.com/hackathons",
+    "internship": "https://unstop.com/internships",
+    "competition": "https://unstop.com/competitions",
+}
+
 
 @dataclass(frozen=True)
 class DiscoveredListing:
@@ -242,13 +253,39 @@ class Discoverer:
     # -- stage 1: sections whose listings surface from the root ------------
 
     def _discover_direct(self, search: str) -> list[DiscoveredListing]:
-        self.on_progress(f"Mapping unstop.com for {search!r}...")
-        links = self._map(UNSTOP_ROOT, search=search)
-        found = [
-            l for l in (parse_listing(u, found_via=UNSTOP_ROOT) for u in links) if l
-        ]
+        """
+        Map the section index first, then the site root as a fallback pool.
+
+        Order matters: the index carries current listings, the root carries
+        the archive. Results are returned newest-first by listing id.
+        """
+        found: list[DiscoveredListing] = []
+        seen: set[str] = set()
+
+        sources = []
+        idx = SECTION_INDEX.get(search)
+        if idx:
+            sources.append((idx, None))
+        sources.append((UNSTOP_ROOT, search))
+
+        for url, term in sources:
+            self.on_progress(f"Mapping {url.split('//')[-1]}...")
+            links = self._map(url, search=term)
+            hits = 0
+            for u in links:
+                l = parse_listing(u, found_via=url)
+                if l and l.listing_id not in seen:
+                    seen.add(l.listing_id)
+                    found.append(l)
+                    hits += 1
+            self.on_progress(f"  {len(links)} links -> {hits} new listings")
+
+        # Listing ids increase over time on Unstop, so descending id is a
+        # cheap recency proxy. Scraping newest-first means most pages we pay
+        # for are live, before any deadline filtering happens.
+        found.sort(key=lambda l: int(l.listing_id), reverse=True)
         self.on_progress(
-            f"  {len(links)} links -> {len(found)} listings for {search!r}"
+            f"  {len(found)} unique listings, newest id {found[0].listing_id if found else 'n/a'}"
         )
         return found
 
