@@ -224,7 +224,8 @@ Rules:
 # and human text like "30 Sep 26".
 _DATE_FORMATS = (
     "%Y-%m-%d", "%d %b %y", "%d %b %Y", "%d %B %Y", "%d/%m/%Y", "%Y/%m/%d",
-    "%b %d, %Y", "%d-%m-%Y",
+    "%b %d, %Y", "%B %d, %Y", "%b %d %Y", "%B %d %Y", "%d-%m-%Y", "%d.%m.%Y",
+    "%d %b, %Y", "%d %B, %Y", "%m/%d/%Y", "%Y%m%d",
 )
 
 
@@ -285,20 +286,75 @@ def looks_usable(s: "ScoredListing") -> bool:
     return True
 
 
-def is_live(s: "ScoredListing", today: dt.date) -> bool:
-    """
-    A listing is live unless we can PROVE it is not.
+# Hard floor. Nothing closing before this ships, whatever the date strings
+# look like. Deliberately blunt: "unparseable therefore keep" let a whole
+# table of 2024 listings through in production, and a stale listing on screen
+# is worse than a missing one.
+HARD_CUTOFF = dt.date(2026, 9, 1)
 
-    Proof is either a parsed deadline strictly before today, or the model
-    reporting is_open=false. An unparseable or absent deadline is not proof,
-    so those are kept rather than silently dropped.
+# Any 4-digit year anywhere in a date-ish string. This is the backstop for
+# formats parse_deadline does not recognise - we may not know WHICH day in
+# 2024 something closed, but "2024" alone is enough to reject it.
+_YEAR_RE = re.compile(r"\b(19|20)(\d{2})\b")
+
+# Wording that means closed regardless of any date on the page.
+_CLOSED_MARKERS = (
+    "registration closed", "registrations closed", "registration is closed",
+    "closed", "expired", "ended", "deadline passed", "no longer accepting",
+)
+
+
+def scan_years(*texts: str) -> list[int]:
+    """Every 4-digit year mentioned across the given strings."""
+    out: list[int] = []
+    for t in texts:
+        if t:
+            out.extend(int(m.group(0)) for m in _YEAR_RE.finditer(t))
+    return out
+
+
+def is_live(
+    s: "ScoredListing", today: dt.date, cutoff: dt.date | None = None
+) -> tuple[bool, str]:
     """
+    Decide whether a listing is still open. Returns (live, reason).
+
+    Rejection is layered so that no single parsing failure can let a stale
+    listing through:
+
+      1. a parsed deadline before the cutoff
+      2. ANY year mentioned in the date fields that is before the cutoff year
+         - catches formats parse_deadline cannot read
+      3. the model reporting is_open=false
+      4. closed/expired wording in the deadline or rationale text
+
+    The cutoff is max(today, HARD_CUTOFF): a listing must close in the future
+    AND no earlier than the hard floor.
+    """
+    floor = max(today, cutoff or HARD_CUTOFF)
+
     d = parse_deadline(s.deadline)
     if d is not None:
         s.deadline_date = d.isoformat()
-        if d < today:
-            return False
-    return bool(s.is_open)
+        if d < floor:
+            return False, f"deadline {d.isoformat()} before {floor.isoformat()}"
+
+    # Backstop: an unreadable date string that still names an old year.
+    years = scan_years(s.deadline, s.end_date, s.start_date)
+    if years and max(years) < floor.year:
+        return False, f"only mentions year(s) {sorted(set(years))}"
+
+    if not s.is_open:
+        return False, "model reported registration closed"
+
+    blob = f"{s.deadline} {s.rationale}".lower()
+    for marker in _CLOSED_MARKERS:
+        if marker in blob:
+            return False, f"text says {marker!r}"
+
+    # Nothing proves it is open either - but an unknown date with no other
+    # red flag is kept, since a missing deadline is common on live pages.
+    return True, "open"
 
 
 # ------------------------------------------------------------------- steps ---
@@ -516,11 +572,13 @@ def run(
                         )
                         say(f"    skip (no content) {l.title_guess[:38]}")
                         continue
-                    if require_live and not is_live(sc, today):
-                        expired.append(sc)
-                        say(f"    skip (closed {sc.deadline_date or sc.deadline or '?'}) "
-                            f"{sc.title[:38]}")
-                        continue
+                    if require_live:
+                        live_ok, why = is_live(sc, today)
+                        if not live_ok:
+                            expired.append(sc)
+                            result.errors.append(f"expired {sc.url}: {why}")
+                            say(f"    skip ({why}) {sc.title[:34]}")
+                            continue
                     live.append(sc)
                     say(f"    [{len(live)}/{target}] {sc.fit_score:3}  {sc.title[:40]}")
 
